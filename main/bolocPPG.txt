@@ -1,0 +1,447 @@
+
+1.Bộ lọc DC và làm mượt tín hiệu 
+
+
+void app_main(void) {
+    ESP_ERROR_CHECK(i2c_master_init());
+    max30102_init_sensor();
+
+    uint8_t buffer[6];
+    uint32_t ir_raw;
+
+    ESP_LOGI(TAG, "He thong bat dau...");
+
+    while (1) {
+        // Đọc dữ liệu từ cảm biến
+        esp_err_t ret = max30102_read_reg(REG_FIFO_DATA, buffer, 6);
+        
+        if (ret == ESP_OK) {
+            // Ghép bit lấy giá trị IR Raw
+            ir_raw = ((uint32_t)buffer[3] << 16) | ((uint32_t)buffer[4] << 8) | buffer[5];
+            ir_raw &= 0x3FFFF; 
+
+            // Kiểm tra xem có đặt tay không
+            if (ir_raw < 50000) {
+                w_prev = 0; // Reset bộ lọc
+                // In ra đường thẳng khi không có tay
+                printf("0 200 -200\n");
+            } else {
+                // ========================================================
+                //      BẮT ĐẦU ĐOẠN CODE BỘ LỌC CỦA BẠN (Y ĐÚC)
+                // ========================================================
+                
+                // [Đoạn code cũ của bạn: Lọc DC]
+                float w = (float)ir_raw + alpha * w_prev;
+                float dc_filtered = w - w_prev;
+                w_prev = w;
+                // --- BƯỚC MỚI: ĐẢO DẤU & LÀM MƯỢT ---
+                // 1. Đảo dấu để đỉnh sóng hướng lên đúng chuẩn y tế
+                float inverted_signal = -1.0 * dc_filtered;
+                // 2. Bộ lọc trung bình động (Moving Average Filter)
+                ma_buffer[ma_index] = inverted_signal;
+                ma_index = (ma_index + 1) % MA_SIZE;
+
+                float smooth_signal = 0;
+                for (int i = 0; i < MA_SIZE; i++) {
+                    smooth_signal += ma_buffer[i];
+                }
+                smooth_signal /= MA_SIZE;
+
+                // 3. In ra giá trị cuối cùng đã làm mượt
+                // printf(">PPG:%f\n", smooth_signal); // Dùng cho Teleplot
+                printf("%f 200 -200\n", smooth_signal); // Dùng cho Serial Plotter
+
+                // ========================================================
+                //      KẾT THÚC ĐOẠN CODE CỦA BẠN
+                // ========================================================
+            }
+        } else {
+            // Xử lý lỗi I2C nếu cần
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(10)); // 100Hz Sampling
+    }
+}
+
+
+
+
+
+
+
+
+code full
+
+// CODE MAX30102 VOI BO LOC DC + MA FILTER 
+
+/** 
+
+
+
+#include <stdio.h>
+#include <math.h>
+#include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_log.h"
+#include "driver/i2c.h"
+
+static const char *TAG = "MAX30102_ALL_IN_ONE";
+
+// =============================================================================
+//                              USER CONFIGURATION
+// =============================================================================
+
+// --- 1. CẤU HÌNH PHẦN CỨNG (I2C) ---
+#define I2C_MASTER_SCL_IO           22      // GPIO SCL (D22 trên ESP32 thường)
+#define I2C_MASTER_SDA_IO           21      // GPIO SDA (D21 trên ESP32 thường)
+#define I2C_MASTER_NUM              0       // I2C Port 0
+#define I2C_MASTER_FREQ_HZ          400000  // Tăng tốc độ lên 400kHz để đọc nhanh hơn
+#define I2C_MASTER_TIMEOUT_MS       1000
+
+// --- 2. CẤU HÌNH MAX30102 ---
+#define MAX30102_ADDR               0x57    // Địa chỉ I2C của cảm biến
+#define REG_INTR_ENABLE_1           0x02
+#define REG_INTR_ENABLE_2           0x03
+#define REG_FIFO_WR_PTR             0x04
+#define REG_FIFO_OVF_CTR            0x05
+#define REG_FIFO_RD_PTR             0x06
+#define REG_FIFO_DATA               0x07
+#define REG_FIFO_CONFIG             0x08
+#define REG_MODE_CONFIG             0x09
+#define REG_SPO2_CONFIG             0x0A
+#define REG_LED1_PA                 0x0C
+#define REG_LED2_PA                 0x0D
+#define REG_PILOT_PA                0x10
+#define REG_MULTI_LED_CTRL1         0x11
+#define REG_MULTI_LED_CTRL2         0x12
+
+// --- 3. CẤU HÌNH BỘ LỌC ---
+#define DC_FILTER_ALPHA             0.95f   // Lọc DC
+#define KALMAN_R                    100.0f  // Nhiễu đo lường
+#define KALMAN_Q                    0.05f   // Nhiễu quá trình
+#define PLOTTER_MIN                 -500    
+#define PLOTTER_MAX                 500     
+#define FINGER_THRESHOLD            50000   // Ngưỡng phát hiện tay
+
+// =============================================================================
+//                          DRIVER MAX30102 (EMBEDDED)
+// =============================================================================
+
+// Hàm viết vào thanh ghi
+static esp_err_t max30102_write_reg(uint8_t reg_addr, uint8_t data) {
+    uint8_t write_buf[2] = {reg_addr, data};
+    return i2c_master_write_to_device(I2C_MASTER_NUM, MAX30102_ADDR, write_buf, sizeof(write_buf), I2C_MASTER_TIMEOUT_MS / portTICK_PERIOD_MS);
+}
+
+// Hàm đọc từ thanh ghi
+static esp_err_t max30102_read_reg(uint8_t reg_addr, uint8_t *data, size_t len) {
+    return i2c_master_write_read_device(I2C_MASTER_NUM, MAX30102_ADDR, &reg_addr, 1, data, len, I2C_MASTER_TIMEOUT_MS / portTICK_PERIOD_MS);
+}
+
+// Hàm khởi tạo sensor
+static void max30102_init_sensor(void) {
+    // 1. Reset sensor
+    max30102_write_reg(REG_MODE_CONFIG, 0x40); 
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    // 2. Cấu hình FIFO
+    max30102_write_reg(REG_FIFO_WR_PTR, 0x00);
+    max30102_write_reg(REG_FIFO_OVF_CTR, 0x00);
+    max30102_write_reg(REG_FIFO_RD_PTR, 0x00);
+    max30102_write_reg(REG_FIFO_CONFIG, 0x4F); // Sample avg = 4, rollover enabled
+
+    // 3. Cấu hình Mode (SpO2 mode: RED + IR)
+    max30102_write_reg(REG_MODE_CONFIG, 0x03); 
+
+    // 4. Cấu hình SpO2 (ADC range 4096nA, 100Hz, 18-bit)
+    max30102_write_reg(REG_SPO2_CONFIG, 0x27); 
+
+    // 5. Cấu hình dòng điện LED (Độ sáng)
+    max30102_write_reg(REG_LED1_PA, 0x24); // LED Đỏ ~7mA
+    max30102_write_reg(REG_LED2_PA, 0x24); // LED IR ~7mA
+    max30102_write_reg(REG_PILOT_PA, 0x7F);
+
+    ESP_LOGI(TAG, "MAX30102 Init Done");
+}
+
+// =============================================================================
+//                          KALMAN FILTER LOGIC
+// =============================================================================
+
+typedef struct {
+    float err_measure;
+    float err_estimate;
+    float q;
+    float current_estimate;
+    float last_estimate;
+    float kalman_gain;
+} SimpleKalmanFilter;
+
+void SimpleKalmanFilter_init(SimpleKalmanFilter *kf, float mea_e, float est_e, float q) {
+    kf->err_measure = mea_e;
+    kf->err_estimate = est_e;
+    kf->q = q;
+    kf->current_estimate = 0;
+    kf->last_estimate = 0;
+    kf->kalman_gain = 0;
+}
+
+float SimpleKalmanFilter_update(SimpleKalmanFilter *kf, float mea) {
+    kf->kalman_gain = kf->err_estimate / (kf->err_estimate + kf->err_measure);
+    kf->current_estimate = kf->last_estimate + kf->kalman_gain * (mea - kf->last_estimate);
+    kf->err_estimate = (1.0f - kf->kalman_gain) * kf->err_estimate + kf->q * fabs(kf->last_estimate - kf->current_estimate);
+    kf->last_estimate = kf->current_estimate;
+    return kf->current_estimate;
+}
+
+// =============================================================================
+//                              MAIN APPLICATION
+// =============================================================================
+
+static esp_err_t i2c_master_init(void) {
+    i2c_config_t conf = {
+        .mode = I2C_MODE_MASTER,
+        .sda_io_num = I2C_MASTER_SDA_IO,
+        .scl_io_num = I2C_MASTER_SCL_IO,
+        .sda_pullup_en = GPIO_PULLUP_ENABLE,
+        .scl_pullup_en = GPIO_PULLUP_ENABLE,
+        .master.clk_speed = I2C_MASTER_FREQ_HZ,
+    };
+    i2c_param_config(I2C_MASTER_NUM, &conf);
+    return i2c_driver_install(I2C_MASTER_NUM, conf.mode, 0, 0, 0);
+}
+
+void app_main(void) {
+    // 1. Khởi tạo I2C
+    ESP_ERROR_CHECK(i2c_master_init());
+    
+    // 2. Khởi tạo Sensor (Dùng hàm vừa viết ở trên)
+    max30102_init_sensor(); 
+
+    uint8_t buffer[6]; // Đọc 6 byte (3 byte RED, 3 byte IR)
+    uint32_t ir_raw;
+    float w_prev = 0;
+    
+    // 3. Khởi tạo Kalman
+    SimpleKalmanFilter kf;
+    SimpleKalmanFilter_init(&kf, KALMAN_R, KALMAN_R, KALMAN_Q);
+
+    ESP_LOGI(TAG, "He thong bat dau do...");
+
+    while (1) {
+        // Đọc dữ liệu từ thanh ghi FIFO_DATA
+        esp_err_t ret = max30102_read_reg(REG_FIFO_DATA, buffer, 6);
+        
+        if (ret == ESP_OK) {
+            // Buffer[0-2]: LED Đỏ, Buffer[3-5]: LED IR
+            // Chúng ta lấy LED IR để đo nhịp tim
+            ir_raw = ((uint32_t)buffer[3] << 16) | ((uint32_t)buffer[4] << 8) | buffer[5];
+            ir_raw &= 0x3FFFF; // Mask bỏ các bit thừa (chỉ lấy 18 bit dữ liệu)
+
+            if (ir_raw < FINGER_THRESHOLD) {
+                // Không có tay
+                w_prev = 0; 
+                kf.last_estimate = 0;
+                printf("0 %d %d\n", PLOTTER_MAX, PLOTTER_MIN);
+            } else {
+                // --- XỬ LÝ TÍN HIỆU ---
+                
+                // 1. Lọc DC Offset (High Pass)
+                float w = (float)ir_raw + DC_FILTER_ALPHA * w_prev;
+                float dc_filtered = w - w_prev;
+                w_prev = w;
+
+                // 2. Đảo dấu (Invert)
+                float inverted_signal = -1.0f * dc_filtered;
+
+                // 3. Lọc Kalman (Low Pass / Smoothing)
+                float final_signal = SimpleKalmanFilter_update(&kf, inverted_signal);
+
+                // 4. In ra Serial Plotter
+                printf("%f %d %d\n", final_signal, PLOTTER_MAX, PLOTTER_MIN);
+            }
+        } else {
+             ESP_LOGE(TAG, "Loi I2C - Khong doc duoc sensor");
+             // Nếu lỗi I2C liên tục, thử reset lại I2C bus hoặc kiểm tra dây
+        }
+        
+        // Sampling rate khoảng 100Hz -> delay 10ms
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+*/
+
+
+
+#include <stdio.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/i2s.h"
+#include "driver/uart.h"
+#include "esp_log.h"
+
+// --- CẤU HÌNH CHÂN I2S (PIN MAPPING) ---
+#define I2S_WS_PIN   15
+#define I2S_SCK_PIN  14
+#define I2S_SD_PIN   32
+
+// --- CẤU HÌNH I2S ---
+#define I2S_NUM         I2S_NUM_0
+#define SAMPLE_RATE     16000   // 16kHz là đủ cho tiếng tim (PCG)
+#define I2S_BUF_LEN     64      // Độ dài bộ đệm đọc mỗi lần
+
+static const char* TAG = "INMP441";
+
+void init_i2s() {
+    i2s_config_t i2s_config = {
+        .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX), // Master Receive
+        .sample_rate = SAMPLE_RATE,
+        .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT, // INMP441 dùng khung 32-bit (dữ liệu thực 24-bit)
+        .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,  // Chỉ lấy kênh trái
+        .communication_format = I2S_COMM_FORMAT_STAND_I2S, // Chuẩn Philips I2S
+        .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1,     // Ngắt mức độ ưu tiên thấp
+        .dma_buf_count = 4,                           // Số lượng bộ đệm DMA
+        .dma_buf_len = I2S_BUF_LEN,                   // Độ dài mỗi bộ đệm
+        .use_apll = false
+    };
+
+    i2s_pin_config_t pin_config = {
+        .bck_io_num = I2S_SCK_PIN,
+        .ws_io_num = I2S_WS_PIN,
+        .data_out_num = I2S_PIN_NO_CHANGE, // Không dùng loa
+        .data_in_num = I2S_SD_PIN
+    };
+
+    // Cài đặt Driver
+    ESP_ERROR_CHECK(i2s_driver_install(I2S_NUM, &i2s_config, 0, NULL));
+    ESP_ERROR_CHECK(i2s_set_pin(I2S_NUM, &pin_config));
+    ESP_ERROR_CHECK(i2s_start(I2S_NUM));
+}
+
+void init_uart() {
+    // Cấu hình UART0 (Cổng USB nạp code) lên tốc độ cao
+    uart_config_t uart_config = {
+        .baud_rate = 921600, // Tốc độ cao để tránh lỗi ký tự lạ khi gửi dữ liệu lớn
+        .data_bits = UART_DATA_8_BITS,
+        .parity    = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE
+    };
+    uart_param_config(UART_NUM_0, &uart_config);
+    uart_driver_install(UART_NUM_0, 1024, 0, 0, NULL, 0);
+}
+
+void app_main(void) {
+    init_uart();
+    init_i2s();
+    
+    // Buffer chứa dữ liệu đọc được
+    int32_t i2s_read_buff[I2S_BUF_LEN];
+    size_t bytes_read = 0;
+
+    ESP_LOGI(TAG, "Bat dau doc du lieu I2S...");
+
+    while (1) {
+        // Hàm này sẽ BLOCKS (chờ) cho đến khi DMA đầy, nên không lo vấn đề Watchdog
+        i2s_read(I2S_NUM, (void*)i2s_read_buff, sizeof(i2s_read_buff), &bytes_read, portMAX_DELAY);
+        // Duyệt qua buffer và gửi từng mẫu
+        // i2s_read_buff chứa các số nguyên 32-bit (Signed Int)
+        for (int i = 0; i < bytes_read / 4; i++) {
+            // INMP441 dữ liệu nằm ở 24 bit cao, 8 bit thấp thường là 0.
+            // Ta dịch phải 14 bit để giảm biên độ số xuống cho dễ nhìn, 
+            // nhưng vẫn giữ được hình dạng sóng.
+            int32_t sample = i2s_read_buff[i] >> 14;
+            // In ra định dạng text để Python hoặc terminal đọc, tránh ký tự lạ
+            printf("%ld\r\n", sample); // Thêm \r để terminal Windows hiển thị đúng
+            fflush(stdout); // Đảm bảo dữ liệu được gửi ngay
+        }
+        // Không cần vTaskDelay ở đây vì i2s_read đã đóng vai trò điều tiết nhịp rồi
+    }
+    // Lưu ý: Đảm bảo baudrate UART trên terminal là 921600 để tránh lỗi ký tự lạ
+}
+
+/** 
+
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/gpio.h"
+#include "esp_log.h"
+#include "esp_adc/adc_oneshot.h"
+
+// --- ĐỊNH NGHĨA CHÂN (PINS) ---
+#define AD8232_OUTPUT_PIN    ADC_CHANNEL_6  // Tương ứng GPIO 34 trên ESP32 thường
+#define AD8232_LO_PLUS_PIN   GPIO_NUM_25    // Chân phát hiện Leads Off +
+#define AD8232_LO_MINUS_PIN  GPIO_NUM_26    // Chân phát hiện Leads Off -
+
+// --- CẤU HÌNH ADC ---
+// ADC_ATTEN_DB_12 (hoặc 11dB cũ) cho phép đo dải áp lên tới ~3.1V - 3.3V
+#define ADC_ATTEN           ADC_ATTEN_DB_12 
+#define ADC_UNIT            ADC_UNIT_1
+
+static const char *TAG = "ECG_SENSOR";
+
+void app_main(void)
+{
+    // 1. Cấu hình GPIO cho chân LO+ và LO- (Input mode)
+    gpio_config_t io_conf = {};
+    io_conf.intr_type = GPIO_INTR_DISABLE;      // Không dùng ngắt
+    io_conf.mode = GPIO_MODE_INPUT;             // Chế độ Input
+    io_conf.pin_bit_mask = (1ULL << AD8232_LO_PLUS_PIN) | (1ULL << AD8232_LO_MINUS_PIN);
+    io_conf.pull_down_en = 0;
+    io_conf.pull_up_en = 0;                     // AD8232 tự đẩy mức logic, không cần pull-up nội
+    gpio_config(&io_conf);
+
+    // 2. Cấu hình ADC (OneShot Mode - Kiểu mới của ESP-IDF v5)
+    adc_oneshot_unit_handle_t adc1_handle;
+    adc_oneshot_unit_init_cfg_t init_config1 = {
+        .unit_id = ADC_UNIT,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_config1, &adc1_handle));
+
+    adc_oneshot_chan_cfg_t config = {
+        .bitwidth = ADC_BITWIDTH_DEFAULT, // Thường là 12-bit (0-4095)
+        .atten = ADC_ATTEN,
+    };
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc1_handle, AD8232_OUTPUT_PIN, &config));
+
+    ESP_LOGI(TAG, "AD8232 System Init Done. Starting Loop...");
+
+    int adc_raw = 0;
+
+    while (1) {
+        // 3. Kiểm tra tuột dây (Leads Off Detection)
+        int lo_plus = gpio_get_level(AD8232_LO_PLUS_PIN);
+        int lo_minus = gpio_get_level(AD8232_LO_MINUS_PIN);
+
+        if (lo_plus == 1 || lo_minus == 1) {
+            // Nếu phát hiện tuột dây, in dấu ! hoặc giá trị 0
+            // Dùng printf để Serial Plotter không bị lẫn tạp info của ESP_LOG
+            printf("0\n"); 
+            // Hoặc log cảnh báo nếu cần debug
+            // ESP_LOGW(TAG, "Leads Off Detected!");
+        } else {
+            // 4. Đọc giá trị ADC
+            ESP_ERROR_CHECK(adc_oneshot_read(adc1_handle, AD8232_OUTPUT_PIN, &adc_raw));
+            
+            // In ra giá trị raw để vẽ đồ thị
+            // Format: "giá_trị\n"
+            printf("%d\n", adc_raw);
+        }
+
+        // Tốc độ lấy mẫu (Sampling Rate)
+        // 10ms ~ 100Hz (Đủ cho ECG cơ bản)
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    // (Optional) Teardown - Thường không chạy tới đây trong vòng lặp vô tận
+    ESP_ERROR_CHECK(adc_oneshot_del_unit(adc1_handle));
+}
+
+*/
+
